@@ -10,23 +10,15 @@ import {
   useActiveExecutionClock,
   useAppConfig,
 } from '../store/selectors';
-import { useAppStore } from '../store';
+import { useAppStore, type DraftAttachment } from '../store';
 import { useIPC } from '../hooks/useIPC';
 import { useSessionInputDraft } from '../hooks/useSessionInputDraft';
 import { MessageCard } from './MessageCard';
 import { SubagentTracker } from './SubagentTracker';
 import { ContextUsageBar } from './ContextUsageBar';
-import type { Message, ContentBlock } from '../types';
+import type { Message, ContentBlock, ImageContent, FileAttachmentContent } from '../types';
 import { Send, Square, Plus, Loader2, Plug, X, Clock } from 'lucide-react';
 import { isScrollNearBottom, resolveSessionScrollTop } from '../utils/chat-scroll-position';
-
-type AttachedFile = {
-  name: string;
-  path: string;
-  size: number;
-  type: string;
-  inlineDataBase64?: string;
-};
 
 export function ChatView() {
   const { t } = useTranslation();
@@ -50,10 +42,6 @@ export function ChatView() {
   const headerRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
   const connectorMeasureRef = useRef<HTMLDivElement>(null);
-  const [pastedImages, setPastedImages] = useState<
-    Array<{ url: string; base64: string; mediaType: string }>
-  >([]);
-  const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -68,6 +56,30 @@ export function ChatView() {
   const scrollStateRequestRef = useRef<number | null>(null);
   const pendingScrollStateRef = useRef<{ sessionId: string; scrollTop: number } | null>(null);
   const isScrollingRef = useRef(false);
+
+  const attachments =
+    useAppStore((s) =>
+      activeSessionId ? s.sessionStates[activeSessionId]?.draftAttachments : undefined
+    ) ?? [];
+  const updateDraftAttachments = useAppStore((s) => s.updateDraftAttachments);
+  const pastedImages = attachments.filter((item) => item.type === 'image');
+  const attachedFiles = attachments.filter((item) => item.type === 'file_attachment');
+
+  // Keep the session from the event's render, even across asynchronous reads.
+  const appendAttachments = (items: DraftAttachment[]) => {
+    if (activeSessionId && items.length) {
+      updateDraftAttachments(activeSessionId, (current) => [...current, ...items]);
+    }
+  };
+
+  const removeAttachments = (items: DraftAttachment[]) => {
+    if (activeSessionId && items.length) {
+      const removed = new Set(items);
+      updateDraftAttachments(activeSessionId, (current) =>
+        current.filter((item) => !removed.has(item))
+      );
+    }
+  };
 
   const hasActiveTurn = Boolean(activeTurn);
   const pendingCount = pendingTurns.length;
@@ -315,33 +327,32 @@ export function ChatView() {
 
     e.preventDefault();
 
-    const newImages: Array<{ url: string; base64: string; mediaType: string }> = [];
+    const images = imageItems.map((item) => item.getAsFile()).filter((file) => file !== null);
+    await addImages(images);
+  };
 
-    for (const item of imageItems) {
-      const blob = item.getAsFile();
-      if (!blob) continue;
-
+  const addImages = async (images: File[]) => {
+    const newImages: ImageContent[] = [];
+    for (const image of images) {
       try {
-        // Resize if needed to stay under API limit
-        const resizedBlob = await resizeImageIfNeeded(blob);
-        const base64 = await blobToBase64(resizedBlob);
-        const url = URL.createObjectURL(resizedBlob);
+        const resized = await resizeImageIfNeeded(image);
         newImages.push({
-          url,
-          base64,
-          mediaType: resizedBlob.type as 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp',
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: resized.type as ImageContent['source']['media_type'],
+            data: await blobToBase64(resized),
+          },
         });
-      } catch (err) {
-        // Notify the user instead of silently dropping the error
+      } catch {
         setGlobalNotice({
-          id: `image-paste-failed-${Date.now()}`,
+          id: `image-process-failed-${Date.now()}`,
           type: 'warning',
           message: t('chat.imageProcessFailed'),
         });
       }
     }
-
-    setPastedImages((prev) => [...prev, ...newImages]);
+    appendAttachments(newImages);
   };
 
   const blobToBase64 = (blob: Blob): Promise<string> => {
@@ -437,23 +448,6 @@ export function ChatView() {
     });
   };
 
-  const removeImage = (index: number) => {
-    setPastedImages((prev) => {
-      const updated = [...prev];
-      URL.revokeObjectURL(updated[index].url);
-      updated.splice(index, 1);
-      return updated;
-    });
-  };
-
-  const removeFile = (index: number) => {
-    setAttachedFiles((prev) => {
-      const updated = [...prev];
-      updated.splice(index, 1);
-      return updated;
-    });
-  };
-
   const handleFileSelect = async () => {
     if (!isElectron || !window.electronAPI) {
       console.log('[ChatView] Not in Electron, file selection not available');
@@ -465,17 +459,18 @@ export function ChatView() {
       if (filePaths.length === 0) return;
 
       // Get file info for each selected file
-      const newFiles = filePaths.map((filePath) => {
+      const newFiles = filePaths.map((filePath): FileAttachmentContent => {
         const fileName = filePath.split(/[/\\]/).pop() || 'unknown';
         return {
-          name: fileName,
-          path: filePath,
+          type: 'file_attachment',
+          filename: fileName,
+          relativePath: filePath,
           size: 0, // Will be set by backend when copying
-          type: 'application/octet-stream',
+          mimeType: 'application/octet-stream',
         };
       });
 
-      setAttachedFiles((prev) => [...prev, ...newFiles]);
+      appendAttachments(newFiles);
     } catch (error) {
       console.error('[ChatView] Error selecting files:', error);
     }
@@ -503,52 +498,27 @@ export function ChatView() {
     const imageFiles = files.filter((file) => file.type.startsWith('image/'));
     const otherFiles = files.filter((file) => !file.type.startsWith('image/'));
 
-    // Process images
-    if (imageFiles.length > 0) {
-      const newImages: Array<{ url: string; base64: string; mediaType: string }> = [];
-
-      for (const file of imageFiles) {
-        try {
-          // Resize if needed to stay under API limit
-          const resizedBlob = await resizeImageIfNeeded(file);
-          const base64 = await blobToBase64(resizedBlob);
-          const url = URL.createObjectURL(resizedBlob);
-          newImages.push({
-            url,
-            base64,
-            mediaType: resizedBlob.type,
-          });
-        } catch (err) {
-          // Notify the user instead of silently dropping the error
-          setGlobalNotice({
-            id: `image-drop-failed-${Date.now()}`,
-            type: 'warning',
-            message: t('chat.imageProcessFailed'),
-          });
-        }
-      }
-
-      setPastedImages((prev) => [...prev, ...newImages]);
-    }
+    if (imageFiles.length > 0) await addImages(imageFiles);
 
     // Process other files
     if (otherFiles.length > 0) {
       const newFiles = await Promise.all(
-        otherFiles.map(async (file) => {
+        otherFiles.map(async (file): Promise<FileAttachmentContent> => {
           const droppedPath = 'path' in file && typeof file.path === 'string' ? file.path : '';
           const inlineDataBase64 = droppedPath ? undefined : await blobToBase64(file);
 
           return {
-            name: file.name,
-            path: droppedPath,
+            type: 'file_attachment',
+            filename: file.name,
+            relativePath: droppedPath,
             size: file.size,
-            type: file.type || 'application/octet-stream',
+            mimeType: file.type || 'application/octet-stream',
             inlineDataBase64,
           };
         })
       );
 
-      setAttachedFiles((prev) => [...prev, ...newFiles]);
+      appendAttachments(newFiles);
     }
   };
 
@@ -605,64 +575,28 @@ export function ChatView() {
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
 
-    // Get value from ref to handle both controlled and uncontrolled cases
-    const currentPrompt = textareaRef.current?.value || prompt;
+    const currentPrompt = prompt.trim();
 
-    if (
-      (!currentPrompt.trim() && pastedImages.length === 0 && attachedFiles.length === 0) ||
-      !activeSessionId ||
-      isSubmitting
-    )
-      return;
+    if ((!currentPrompt && attachments.length === 0) || !activeSessionId || isSubmitting) return;
 
     setIsSubmitting(true);
     try {
-      // Build content blocks
-      const contentBlocks: ContentBlock[] = [];
-
-      // Add images first
-      pastedImages.forEach((img) => {
-        contentBlocks.push({
-          type: 'image',
-          source: {
-            type: 'base64',
-            media_type: img.mediaType as 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp',
-            data: img.base64,
-          },
-        });
-      });
-
-      // Add file attachments
-      attachedFiles.forEach((file) => {
-        contentBlocks.push({
-          type: 'file_attachment',
-          filename: file.name,
-          relativePath: file.path, // Will be processed by backend to copy to .tmp
-          size: file.size,
-          mimeType: file.type,
-          inlineDataBase64: file.inlineDataBase64,
-        });
-      });
+      const contentBlocks: ContentBlock[] = [...pastedImages, ...attachedFiles];
 
       // Add text if present
-      if (currentPrompt.trim()) {
+      if (currentPrompt) {
         contentBlocks.push({
           type: 'text',
-          text: currentPrompt.trim(),
+          text: currentPrompt,
         });
       }
 
       // Send message with content blocks
       await continueSession(activeSessionId, contentBlocks);
 
-      // Clean up
       setPrompt('');
-      if (textareaRef.current) {
-        textareaRef.current.value = '';
-      }
-      pastedImages.forEach((img) => URL.revokeObjectURL(img.url));
-      setPastedImages([]);
-      setAttachedFiles([]);
+      // Leave any files added while this submission was pending in the draft.
+      removeAttachments(attachments);
     } finally {
       setIsSubmitting(false);
     }
@@ -795,15 +729,15 @@ export function ChatView() {
             {pastedImages.length > 0 && (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2 mb-3 max-h-[28vh] overflow-y-auto p-1 [scrollbar-gutter:stable]">
                 {pastedImages.map((img, index) => (
-                  <div key={img.url || `pasted-image-${index}`} className="relative group">
+                  <div key={index} className="relative group">
                     <img
-                      src={img.url}
+                      src={`data:${img.source.media_type};base64,${img.source.data}`}
                       alt={t('common.pastedImageAlt', { index: index + 1 })}
                       className="w-full aspect-square object-cover rounded-lg border border-border block"
                     />
                     <button
                       type="button"
-                      onClick={() => removeImage(index)}
+                      onClick={() => removeAttachments([img])}
                       className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-error text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
                     >
                       <X className="w-3 h-3" />
@@ -818,15 +752,15 @@ export function ChatView() {
               <div className="space-y-2 mb-3 max-h-[22vh] overflow-y-auto p-1 [scrollbar-gutter:stable]">
                 {attachedFiles.map((file, index) => (
                   <div
-                    key={file.path || `attached-file-${index}`}
+                    key={index}
                     className="flex items-center gap-2 px-3 py-2 rounded-lg bg-surface-muted border border-border group"
                   >
                     <div className="flex-1 min-w-0">
-                      <p className="text-sm text-text-primary truncate">{file.name}</p>
+                      <p className="text-sm text-text-primary truncate">{file.filename}</p>
                     </div>
                     <button
                       type="button"
-                      onClick={() => removeFile(index)}
+                      onClick={() => removeAttachments([file])}
                       className="w-6 h-6 rounded-full bg-error/10 hover:bg-error/20 text-error flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -895,13 +829,7 @@ export function ChatView() {
                 )}
                 <button
                   type="submit"
-                  disabled={
-                    (!prompt.trim() &&
-                      !textareaRef.current?.value.trim() &&
-                      pastedImages.length === 0 &&
-                      attachedFiles.length === 0) ||
-                    isSubmitting
-                  }
+                  disabled={(!prompt.trim() && attachments.length === 0) || isSubmitting}
                   className="w-9 h-9 rounded-2xl flex items-center justify-center bg-accent text-background disabled:opacity-50 disabled:cursor-not-allowed hover:bg-accent-hover transition-colors"
                   title={t('chat.sendMessage')}
                 >

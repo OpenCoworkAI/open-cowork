@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import type {
   Session,
   Message,
+  FileAttachmentContent,
+  ImageContent,
   TraceStep,
   PermissionRequest,
   SudoPasswordRequest,
@@ -42,8 +44,11 @@ export interface CompactionEvent {
   type: 'auto' | 'manual';
 }
 
+export type DraftAttachment = ImageContent | FileAttachmentContent;
+
 // Unified per-session state that replaces 8 parallel xxxBySession Maps
 export interface SessionState {
+  draftAttachments?: DraftAttachment[];
   messages: Message[];
   partialMessage: string;
   partialThinking: string;
@@ -146,6 +151,11 @@ interface AppState {
   setActiveSession: (sessionId: string | null) => void;
   setSessionScrollPosition: (sessionId: string, scrollTop: number) => void;
   setSessionInputDraft: (sessionId: string, draft: string) => void;
+
+  updateDraftAttachments: (
+    sessionId: string,
+    update: (current: DraftAttachment[]) => DraftAttachment[]
+  ) => void;
 
   addMessage: (sessionId: string, message: Message) => void;
   updateMessage: (sessionId: string, messageId: string, updates: Partial<Message>) => void;
@@ -355,6 +365,18 @@ export const useAppStore = create<AppState>((set) => ({
           ...state.sessionInputDrafts,
           [sessionId]: draft,
         },
+      };
+    }),
+
+  updateDraftAttachments: (sessionId, update) =>
+    set((state) => {
+      // File pickers and image conversion may finish after a session is deleted.
+      if (!state.sessions.some((session) => session.id === sessionId)) return state;
+      const current = state.sessionStates[sessionId]?.draftAttachments ?? [];
+      return {
+        sessionStates: patchSession(state.sessionStates, sessionId, {
+          draftAttachments: update(current),
+        }),
       };
     }),
 
