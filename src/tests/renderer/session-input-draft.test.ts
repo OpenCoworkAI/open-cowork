@@ -93,6 +93,19 @@ describe('useSessionInputDraft', () => {
     expect(useAppStore.getState().sessionInputDrafts).toEqual({ a: 'hello', b: 'from b' });
   });
 
+  it('clears only the submitted draft when a send finishes after switching', () => {
+    const api: DraftApi = { prompt: '', setPrompt: () => undefined };
+    render(createElement(ActiveSessionDraft, { api }));
+    act(() => api.setPrompt('sent from A'));
+    const finishA = api.setPrompt;
+    act(() => useAppStore.getState().setActiveSession('b'));
+    act(() => api.setPrompt('unsent in B'));
+    act(() => finishA(''));
+
+    expect(api.prompt).toBe('unsent in B');
+    expect(useAppStore.getState().sessionInputDrafts).toEqual({ b: 'unsent in B' });
+  });
+
   it('keeps the draft when the composer unmounts and the session still exists', () => {
     const api: DraftApi = { prompt: '', setPrompt: () => undefined };
     const view = render(createElement(ActiveSessionDraft, { api }));
