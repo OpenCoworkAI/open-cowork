@@ -1,4 +1,10 @@
-import { describe, expect, it, vi } from 'vitest';
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SandboxSync } from '../src/main/sandbox/sandbox-sync';
+import { LimaSync } from '../src/main/sandbox/lima-sync';
+import type { FileAttachmentContent, Session } from '../src/renderer/types';
 import type { DatabaseInstance } from '../src/main/db/database';
 
 vi.mock('electron', () => ({
@@ -424,5 +430,126 @@ describe('SessionManager.renameSession', () => {
     expect(() => manager.renameSession('gone', 'New title')).toThrow('Session not found: gone');
     expect(db.sessions.update).not.toHaveBeenCalled();
     expect(sendToRenderer).not.toHaveBeenCalled();
+  });
+});
+
+describe('SessionManager file attachments', () => {
+  let cwd: string;
+  let manager: SessionManager;
+
+  beforeEach(() => {
+    cwd = fs.mkdtempSync(path.join(tmpdir(), 'attachment-compare-'));
+    manager = new SessionManager(makeDb(), vi.fn());
+  });
+
+  afterEach(() => {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+
+  async function stage(id: string, files: FileAttachmentContent[]) {
+    const session: Session = {
+      id,
+      title: id,
+      status: 'idle',
+      cwd,
+      createdAt: 1,
+      updatedAt: 1,
+      memoryEnabled: false,
+      mountedPaths: [],
+      allowedTools: [],
+    };
+    const blocks = await manager['processFileAttachments'](session, files);
+    expect(blocks).toHaveLength(files.length);
+    return blocks.map((block) => {
+      if (block.type !== 'file_attachment') throw new Error('Expected a file attachment');
+      return block;
+    });
+  }
+
+  function inline(text: string): FileAttachmentContent {
+    return {
+      type: 'file_attachment',
+      filename: 'report.csv',
+      relativePath: '',
+      size: 0,
+      inlineDataBase64: Buffer.from(text).toString('base64'),
+    };
+  }
+
+  function read(file: FileAttachmentContent) {
+    return fs.readFileSync(path.join(cwd, file.relativePath), 'utf8');
+  }
+
+  it('keeps same-named attachments distinct when comparing two reports', async () => {
+    const inputs = ['January', 'February'].map((month): FileAttachmentContent => {
+      const folder = path.join(cwd, month);
+      fs.mkdirSync(folder);
+      const source = path.join(folder, 'report.csv');
+      fs.writeFileSync(source, month);
+      return {
+        type: 'file_attachment',
+        filename: 'report.csv',
+        relativePath: source,
+        size: month.length,
+        mimeType: 'text/csv',
+      };
+    });
+    const files = await stage('compare', inputs);
+    expect(files.map(read)).toEqual(['January', 'February']);
+    expect(files[0].relativePath).not.toBe(files[1].relativePath);
+    expect(files.map((file) => file.filename)).toEqual(['report.csv', 'report.csv']);
+  });
+
+  it('keeps an empty dropped file separate from a selected file with the same name', async () => {
+    const filename = '月度 统计.csv';
+    const source = path.join(cwd, filename);
+    fs.writeFileSync(source, 'data');
+    const files = await stage('compare', [
+      { type: 'file_attachment', filename, relativePath: source, size: 0 },
+      { ...inline(''), filename },
+    ]);
+    expect(files.map(read)).toEqual(['data', '']);
+    expect(files.map((file) => file.size)).toEqual([4, 0]);
+    expect(files.map((file) => path.basename(file.relativePath))).toEqual([filename, filename]);
+    expect(fs.readFileSync(source, 'utf8')).toBe('data');
+  });
+
+  it('preserves old paths across later messages and sessions sharing a workspace', async () => {
+    fs.mkdirSync(path.join(cwd, '.tmp'));
+    const legacy = path.join(cwd, '.tmp', 'report.csv');
+    fs.writeFileSync(legacy, 'original');
+    const [first] = await stage('A', [inline('one')]);
+    const [[next], [other]] = await Promise.all([
+      stage('A', [inline('two')]),
+      stage('B', [inline('three')]),
+    ]);
+    expect([first, next, other].map(read)).toEqual(['one', 'two', 'three']);
+    expect(fs.readFileSync(legacy, 'utf8')).toBe('original');
+    expect(other).not.toHaveProperty('inlineDataBase64');
+    expect(other.size).toBe(5);
+  });
+
+  it.each([
+    ['WSL', SandboxSync],
+    ['Lima', LimaSync],
+  ] as const)('syncs the distinct paths recorded in the message to %s', async (_platform, sync) => {
+    vi.spyOn(sync, 'getSandboxPath').mockReturnValue('/sandbox');
+    const copy = vi.spyOn(sync, 'syncFileToSandbox').mockResolvedValue({
+      success: true,
+      sandboxPath: '/sandbox',
+    });
+    const files = await stage('compare', [inline('one'), inline('two')]);
+    expect(copy).toHaveBeenCalledTimes(2);
+    expect(files[0].relativePath).not.toBe(files[1].relativePath);
+    files.forEach((file, index) => {
+      expect(file.relativePath).toMatch(/^\.tmp\//);
+      expect(file.relativePath).not.toContain('\\');
+      expect(copy).toHaveBeenNthCalledWith(
+        index + 1,
+        'compare',
+        path.join(cwd, file.relativePath),
+        file.relativePath
+      );
+    });
   });
 });
