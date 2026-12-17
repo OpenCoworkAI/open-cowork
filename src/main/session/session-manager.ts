@@ -529,61 +529,53 @@ export class SessionManager {
         const fileBlock = block as FileAttachmentContent;
 
         try {
-          // Create .tmp directory if it doesn't exist
-          const tmpDir = path.join(session.cwd || process.cwd(), '.tmp');
-          if (!fs.existsSync(tmpDir)) {
-            fs.mkdirSync(tmpDir, { recursive: true });
-            log('[SessionManager] Created .tmp directory:', tmpDir);
-          }
+          const sourcePath = (fileBlock.relativePath || '').trim();
+          const filename = path.basename(
+            fileBlock.filename || sourcePath || `attachment-${Date.now()}`
+          );
+          if (!filename || filename === '.' || filename === '..') continue;
 
-          // Get source file path from the file attachment
-          const sourcePath = (fileBlock.relativePath || '').trim(); // This is the full path from Electron
-          // IMPORTANT: Use path.basename() to extract only the filename, not the full path
-          const fallbackFilename = fileBlock.filename || sourcePath || `attachment-${Date.now()}`;
-          const destFilename = path.basename(fallbackFilename);
-          if (!destFilename) continue;
-          const destPath = path.join(tmpDir, destFilename);
-          let actualSize = 0;
-
-          // Copy file to .tmp directory
-          if (sourcePath && fs.existsSync(sourcePath)) {
-            fs.copyFileSync(sourcePath, destPath);
-
-            // Get actual file size
-            const stats = fs.statSync(destPath);
-            actualSize = stats.size;
-
-            log(
-              '[SessionManager] Copied file:',
-              sourcePath,
-              '->',
-              destPath,
-              `(${actualSize} bytes)`
-            );
-          } else if (fileBlock.inlineDataBase64) {
-            const buffer = Buffer.from(fileBlock.inlineDataBase64, 'base64');
-            fs.writeFileSync(destPath, buffer);
-            actualSize = buffer.length;
-            log('[SessionManager] Wrote file from inline data:', destPath, `(${actualSize} bytes)`);
-          } else {
+          const hasSource = sourcePath.length > 0 && fs.existsSync(sourcePath);
+          const inline =
+            !hasSource && typeof fileBlock.inlineDataBase64 === 'string'
+              ? Buffer.from(fileBlock.inlineDataBase64, 'base64')
+              : null;
+          if (!hasSource && !inline) {
             logError(
               '[SessionManager] Source file not found and inline data missing:',
               sourcePath || '(empty path)'
             );
-            // Skip this file attachment
             continue;
           }
+
+          // Allocate atomically per attachment. Sessions can share a workspace,
+          // and earlier messages must keep pointing to their original bytes.
+          const tmpDir = path.join(session.cwd || process.cwd(), '.tmp');
+          fs.mkdirSync(tmpDir, { recursive: true });
+          const directory = fs.mkdtempSync(path.join(tmpDir, 'attachment-'));
+          const destPath = path.join(directory, filename);
+          const relativePath = path.posix.join('.tmp', path.basename(directory), filename);
+          try {
+            if (inline) {
+              fs.writeFileSync(destPath, inline, { flag: 'wx' });
+            } else {
+              fs.copyFileSync(sourcePath, destPath, fs.constants.COPYFILE_EXCL);
+            }
+          } catch (error) {
+            fs.rmSync(directory, { recursive: true, force: true });
+            throw error;
+          }
+          const actualSize = fs.statSync(destPath).size;
 
           // If sandbox is already initialized, sync the file to sandbox as well
           // This handles the case where user attaches files in subsequent messages
           const sandboxPath = SandboxSync.getSandboxPath(session.id);
           if (sandboxPath) {
-            const sandboxRelativePath = `.tmp/${destFilename}`;
-            log('[SessionManager] Syncing attached file to sandbox:', sandboxRelativePath);
+            log('[SessionManager] Syncing attached file to sandbox:', relativePath);
             const syncResult = await SandboxSync.syncFileToSandbox(
               session.id,
               destPath,
-              sandboxRelativePath
+              relativePath
             );
             if (syncResult.success) {
               log('[SessionManager] File synced to sandbox:', syncResult.sandboxPath);
@@ -596,12 +588,11 @@ export class SessionManager {
             const { LimaSync } = await import('../sandbox/lima-sync');
             const limaSandboxPath = LimaSync.getSandboxPath(session.id);
             if (limaSandboxPath) {
-              const sandboxRelativePath = `.tmp/${destFilename}`;
-              log('[SessionManager] Syncing attached file to Lima sandbox:', sandboxRelativePath);
+              log('[SessionManager] Syncing attached file to Lima sandbox:', relativePath);
               const syncResult = await LimaSync.syncFileToSandbox(
                 session.id,
                 destPath,
-                sandboxRelativePath
+                relativePath
               );
               if (syncResult.success) {
                 log('[SessionManager] File synced to Lima sandbox:', syncResult.sandboxPath);
@@ -613,12 +604,11 @@ export class SessionManager {
           }
 
           // Update the content block with the new relative path and actual size
-          const relativePathFromCwd = path.join('.tmp', destFilename);
           const restFileBlock = { ...fileBlock };
           delete restFileBlock.inlineDataBase64;
           processedContent.push({
             ...restFileBlock,
-            relativePath: relativePathFromCwd,
+            relativePath,
             size: actualSize,
           });
         } catch (error) {
